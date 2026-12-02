@@ -572,6 +572,9 @@ export const dict = {
   "dialog.server.menu.remove": "Remove",
   "dialog.server.menu.hide": "Hide from project list",
   "dialog.server.menu.show": "Show in project list",
+  "server.menu.hide": "Hide",
+  "server.menu.show": "Show",
+  "settings.servers.hidden": "Hidden",
 
   "server.row.incompatible":
     "This server is running OpenCode {{version}}, which isn't compatible with this app. Upgrade it to OpenCode V2 to continue.",
@@ -987,6 +990,9 @@ export const dict = {
   "settings.experimental.row.newTimeline.title": "New timeline",
   "settings.experimental.row.newTimeline.description":
     "A redesigned session timeline that groups what the agent did, with one status line below the turn",
+  "settings.experimental.row.newCodeModeTimeline.title": "New Code Mode timeline",
+  "settings.experimental.row.newCodeModeTimeline.description":
+    "Flatten Code Mode scripts into native timeline rows when New timeline is enabled",
   "settings.experimental.row.questionComposer.title": "New question UI",
   "settings.experimental.row.questionComposer.description": "Answer questions from the composer",
   "settings.experimental.row.tabGroups.title": "Tab groups",

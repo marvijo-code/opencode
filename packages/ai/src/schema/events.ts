@@ -59,7 +59,7 @@ export type FinishReason = Schema.Schema.Type<typeof FinishReason>
  * `providerMetadata` always carries the provider's raw usage payload —
  * keyed by provider name (`{ openai: ... }`, `{ anthropic: ... }`, etc.)
  * — for fields we don't normalize and for billing-level audit trails.
- * Matches the same escape-hatch field on `LLMEvent`.
+ * Matches the same escape-hatch field on `StreamEvent`.
  */
 export class Usage extends Schema.Class<Usage>("AI.Usage")({
   /** Effective input size of the final message iteration, when reported; not billed totals. */
@@ -85,11 +85,11 @@ export class Usage extends Schema.Class<Usage>("AI.Usage")({
    * means a provider reporting `reasoningTokens > outputTokens` produces a
    * harmless zero rather than a negative that crashes downstream schemas.
    */
-  get visibleOutputTokens() {
-    return Math.max(0, (this.outputTokens ?? 0) - (this.reasoningTokens ?? 0))
+  static visibleOutputTokens(usage: Usage) {
+    return Math.max(0, (usage.outputTokens ?? 0) - (usage.reasoningTokens ?? 0))
   }
 
-  static from(input: UsageInput) {
+  static override make(input: UsageInput) {
     return input instanceof Usage ? input : new Usage(input)
   }
 }
@@ -309,7 +309,7 @@ export const RawEvent = Schema.Struct({
 }).annotate({ identifier: "LLM.Event.Raw" })
 export type RawEvent = Schema.Schema.Type<typeof RawEvent>
 
-const llmEventTagged = Schema.Union([
+const streamEventTagged = Schema.Union([
   CompactionPart,
   StepStart,
   TextStart,
@@ -338,12 +338,7 @@ type WithUsage<Event extends { readonly usage?: Usage }> = Omit<Event, "type" | 
 const contentBlockID = (value: ContentBlockID | string) => ContentBlockID.make(value)
 const toolCallID = (value: ToolCallID | string) => ToolCallID.make(value)
 
-/**
- * camelCase aliases for `LLMEvent.guards` (provided by `Schema.toTaggedUnion`).
- * Lets consumers write `events.filter(LLMEvent.is.toolCall)` instead of
- * `events.filter(LLMEvent.guards["tool-call"])`.
- */
-export const LLMEvent = Object.assign(llmEventTagged, {
+export const StreamEvent = Object.assign(streamEventTagged, {
   compaction: CompactionPart.make,
   stepStart: StepStart.make,
   textStart: (input: WithID<TextStart, ContentBlockID>) => TextStart.make({ ...input, id: contentBlockID(input.id) }),
@@ -373,42 +368,22 @@ export const LLMEvent = Object.assign(llmEventTagged, {
   stepFinish: (input: WithUsage<StepFinish>) =>
     StepFinish.make({
       ...input,
-      usage: input.usage === undefined ? undefined : Usage.from(input.usage),
+      usage: input.usage === undefined ? undefined : Usage.make(input.usage),
     }),
   finish: (input: WithUsage<Finish>) =>
     Finish.make({
       ...input,
-      usage: input.usage === undefined ? undefined : Usage.from(input.usage),
+      usage: input.usage === undefined ? undefined : Usage.make(input.usage),
     }),
   raw: RawEvent.make,
-  is: {
-    compaction: llmEventTagged.guards.compaction,
-    stepStart: llmEventTagged.guards["step-start"],
-    textStart: llmEventTagged.guards["text-start"],
-    textDelta: llmEventTagged.guards["text-delta"],
-    textEnd: llmEventTagged.guards["text-end"],
-    reasoningStart: llmEventTagged.guards["reasoning-start"],
-    reasoningDelta: llmEventTagged.guards["reasoning-delta"],
-    reasoningEnd: llmEventTagged.guards["reasoning-end"],
-    toolInputStart: llmEventTagged.guards["tool-input-start"],
-    toolInputDelta: llmEventTagged.guards["tool-input-delta"],
-    toolInputEnd: llmEventTagged.guards["tool-input-end"],
-    toolInputError: llmEventTagged.guards["tool-input-error"],
-    toolCall: llmEventTagged.guards["tool-call"],
-    toolResult: llmEventTagged.guards["tool-result"],
-    media: llmEventTagged.guards.media,
-    stepFinish: llmEventTagged.guards["step-finish"],
-    finish: llmEventTagged.guards.finish,
-    raw: llmEventTagged.guards.raw,
-  },
 })
-export type LLMEvent = Schema.Schema.Type<typeof llmEventTagged>
+export type StreamEvent = Schema.Schema.Type<typeof streamEventTagged>
 
 /** Joins deltas per fragment, letting an authoritative end value replace that fragment's accumulated deltas. */
 const joinFragments = (
-  events: ReadonlyArray<LLMEvent>,
-  isDelta: (event: LLMEvent) => event is LLMEvent & { id: string; text: string },
-  isEnd: (event: LLMEvent) => event is LLMEvent & { id: string; text?: string },
+  events: ReadonlyArray<StreamEvent>,
+  isDelta: (event: StreamEvent) => event is StreamEvent & { id: string; text: string },
+  isEnd: (event: StreamEvent) => event is StreamEvent & { id: string; text?: string },
 ) => {
   const order: string[] = []
   const parts = new Map<string, string>()
@@ -425,13 +400,21 @@ const joinFragments = (
   return order.map((id) => parts.get(id)).join("")
 }
 
-const responseText = (events: ReadonlyArray<LLMEvent>) =>
-  joinFragments(events, LLMEvent.is.textDelta, LLMEvent.is.textEnd)
+const responseText = (events: ReadonlyArray<StreamEvent>) =>
+  joinFragments(
+    events,
+    (event) => event.type === "text-delta",
+    (event) => event.type === "text-end",
+  )
 
-const responseReasoning = (events: ReadonlyArray<LLMEvent>) =>
-  joinFragments(events, LLMEvent.is.reasoningDelta, LLMEvent.is.reasoningEnd)
+const responseReasoning = (events: ReadonlyArray<StreamEvent>) =>
+  joinFragments(
+    events,
+    (event) => event.type === "reasoning-delta",
+    (event) => event.type === "reasoning-end",
+  )
 
-const responseUsage = (events: ReadonlyArray<LLMEvent>) =>
+const responseUsage = (events: ReadonlyArray<StreamEvent>) =>
   events.reduce<Usage | undefined>(
     (usage, event) => ("usage" in event && event.usage !== undefined ? event.usage : usage),
     undefined,
@@ -451,7 +434,7 @@ interface ToolInputAssembly {
 }
 
 interface ResponseState {
-  readonly events: LLMEvent[]
+  readonly events: StreamEvent[]
   readonly message: AssistantMessage
   readonly usage?: Usage
   readonly finish?: FinishDetails
@@ -474,9 +457,9 @@ const finishDetails = (event: FinishDetails): FinishDetails => ({
   ...(event.raw === undefined ? {} : { raw: event.raw }),
 })
 
-const appendEvent = (state: ResponseState, event: LLMEvent): ResponseState => {
+const appendEvent = (state: ResponseState, event: StreamEvent): ResponseState => {
   state.events.push(event)
-  if (LLMEvent.is.finish(event)) {
+  if (event.type === "finish") {
     return {
       ...state,
       usage: event.usage ?? state.usage,
@@ -554,13 +537,15 @@ const reduceContentDelta = (
 }
 
 const reduceContentEnd = (state: ResponseState, type: ContentKind, event: TextEnd | ReasoningEnd): ResponseState => {
-  const parts = contentParts(state, type)
+  // An end that carries the final text still counts when no start or delta came before it.
+  const started = event.text === undefined ? state : ensureContent(state, type, event.id, event.providerMetadata)
+  const parts = contentParts(started, type)
   const current = parts[event.id]
-  if (!current) return state
+  if (!current) return started
   const text = event.text ?? current.text
   const providerMetadata = event.providerMetadata ?? current.providerMetadata
   return withContentParts(
-    replaceContent(state, current.contentIndex, contentPart(type, text, providerMetadata)),
+    replaceContent(started, current.contentIndex, contentPart(type, text, providerMetadata)),
     type,
     {
       ...parts,
@@ -631,7 +616,7 @@ const reduceToolCall = (state: ResponseState, event: ToolCall): ResponseState =>
   return { ...appendContent(state, toolCallContent(event)), toolInputs }
 }
 
-const reduceResponseState = (state: ResponseState, event: LLMEvent): ResponseState => {
+const reduceResponseState = (state: ResponseState, event: StreamEvent): ResponseState => {
   if (event.type === "raw") return state
   const next = appendEvent(state, event)
   switch (event.type) {
@@ -675,9 +660,17 @@ const reduceResponseState = (state: ResponseState, event: LLMEvent): ResponseSta
   }
 }
 
+/** The result of one model call: its assistant message, its usage, and why it stopped. */
+export interface TextResponse {
+  readonly message: AssistantMessage
+  readonly usage?: Usage
+  readonly finish: FinishDetails
+}
+
+/** One call's folded output and the events it came from. Internal: `generate` returns a `TextResponse`. */
 export class LLMResponse extends Schema.Class<LLMResponse>("LLM.Response")({
   message: AssistantMessage,
-  events: Schema.Array(LLMEvent),
+  events: Schema.Array(StreamEvent),
   usage: Schema.optional(Usage),
   finish: FinishDetails,
 }) {
@@ -693,7 +686,7 @@ export class LLMResponse extends Schema.Class<LLMResponse>("LLM.Response")({
 
   /** Completed tool calls emitted by the provider. */
   get toolCalls() {
-    return this.events.filter(LLMEvent.is.toolCall)
+    return this.events.filter((event) => event.type === "tool-call")
   }
 }
 
@@ -724,18 +717,22 @@ export namespace ResponseFold {
           finish: state.finish,
         })
 
+  /** The `TextResponse` for a call, as `generate` returns it. */
+  export const result = (message: AssistantMessage, usage: Usage | undefined, finish: FinishDetails): TextResponse =>
+    usage === undefined ? { message, finish } : { message, usage, finish }
+
   /** Output that arrived before a failure, or `undefined` if only `step-start` did; an unfinished response reports `error`. */
   export const partial = (state: State) =>
-    state.events.every(LLMEvent.is.stepStart)
+    state.events.every((event) => event.type === "step-start")
       ? undefined
-      : complete({ ...state, finish: state.finish ?? { reason: "error" } })
+      : result(state.message, state.usage, state.finish ?? { reason: "error" })
 }
 
 export namespace LLMResponse {
-  export type Output = LLMResponse | { readonly events: ReadonlyArray<LLMEvent>; readonly usage?: Usage }
+  export type Output = LLMResponse | { readonly events: ReadonlyArray<StreamEvent>; readonly usage?: Usage }
 
   /** Assemble a response from a collected event list, or `undefined` if it has no terminal finish. */
-  export const fromEvents = (events: ReadonlyArray<LLMEvent>) =>
+  export const fromEvents = (events: ReadonlyArray<StreamEvent>) =>
     ResponseFold.complete(events.reduce(ResponseFold.reduce, ResponseFold.empty()))
 
   /** Concatenate assistant text from a response or collected event list. */
@@ -745,7 +742,7 @@ export namespace LLMResponse {
   export const usage = (response: Output) => response.usage ?? responseUsage(response.events)
 
   /** Return completed tool calls from a response or collected event list. */
-  export const toolCalls = (response: Output) => response.events.filter(LLMEvent.is.toolCall)
+  export const toolCalls = (response: Output) => response.events.filter((event) => event.type === "tool-call")
 
   /** Concatenate reasoning text from a response or collected event list. */
   export const reasoning = (response: Output) => responseReasoning(response.events)
